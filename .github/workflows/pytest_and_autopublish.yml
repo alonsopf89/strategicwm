@@ -3,12 +3,13 @@ name: Unittests & Auto-publish
 # Allow to trigger the workflow manually (e.g. when deps changes)
 on: [push, workflow_dispatch]
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   pytest-job:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     timeout-minutes: 30
 
     concurrency:
@@ -17,6 +18,10 @@ jobs:
 
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      with:
+        persist-credentials: false
+
+    # Install deps
     - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
       with:
         python-version: "3.10"
@@ -42,10 +47,16 @@ jobs:
       && github.ref == 'refs/heads/main'
     needs: pytest-job  # Only publish after tests are successful
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.workflow }}-publish-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
-      contents: write
+      contents: read
       id-token: write
     timeout-minutes: 30
+    outputs:
+      should_publish: ${{ steps.check_version.outputs.should_publish }}
+      local_ver: ${{ steps.check_version.outputs.local_ver }}
 
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -54,103 +65,136 @@ jobs:
     - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
       with:
         python-version: '3.12'
-    - name: Check version and build if new
+    - name: Check version and build artifacts BEFORE GCP auth
       id: check_version
+      shell: bash
       run: |
+        set -euo pipefail
         python -m pip install --upgrade pip build twine packaging
         python -m build
-        LOCAL_VER=$(python -c "import glob, os; whl=glob.glob('dist/*.whl')[0]; print(os.path.basename(whl).split('-')[1])")
-        PYPI_VER=$(python -c "import json, urllib.request; print(json.loads(urllib.request.urlopen('https://pypi.org/pypi/strategicwm/json').read())['info']['version'])")
-        echo "Local: $LOCAL_VER, PyPI: $PYPI_VER"
-        if python -c "from packaging.version import Version; exit(0 if Version('$LOCAL_VER') > Version('$PYPI_VER') else 1)"; then
-          echo "should_publish=true" >> "$GITHUB_OUTPUT"
+
+        LOCAL_VER="$(python3 - <<'PY'
+        import email, glob, zipfile
+        whls = sorted(glob.glob('dist/*.whl'))
+        if len(whls) != 1:
+          raise SystemExit(f"Expected 1 wheel in dist/, found {len(whls)}")
+        with zipfile.ZipFile(whls[0]) as zf:
+          meta = [n for n in zf.namelist() if n.endswith('.dist-info/METADATA')][0]
+          msg = email.message_from_bytes(zf.read(meta))
+        print(msg['Version'].strip())
+        PY
+        )"
+        PYPI_VER="$(python3 -c "import json, urllib.request; print(json.loads(urllib.request.urlopen('https://pypi.org/pypi/strategicwm/json').read())['info']['version'])")"
+        echo "Local: ${LOCAL_VER}, PyPI: ${PYPI_VER}"
+        echo "local_ver=${LOCAL_VER}" >> "${GITHUB_OUTPUT}"
+        if python3 -c "import sys; from packaging.version import Version; sys.exit(0 if Version(sys.argv[1]) > Version(sys.argv[2]) else 1)" "${LOCAL_VER}" "${PYPI_VER}"; then
+          echo "should_publish=true" >> "${GITHUB_OUTPUT}"
         else
-          echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          echo "should_publish=false" >> "${GITHUB_OUTPUT}"
         fi
+
     - name: Authenticate to Google Cloud (OSS Exit Gate)
       if: steps.check_version.outputs.should_publish == 'true'
       uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
       with:
         workload_identity_provider: 'projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github'
+
     - name: Set up Cloud SDK
       if: steps.check_version.outputs.should_publish == 'true'
       uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
-    - name: Clean up failed staging attempt for this exact version (if any)
-      if: steps.check_version.outputs.should_publish == 'true'
-      run: |
-        python3 - <<'PY'
-        import email, glob, re, subprocess, tarfile, zipfile
-        seen = set()
-        for f in sorted(glob.glob("dist/**/*.whl", recursive=True) + glob.glob("dist/**/*.tar.gz", recursive=True)):
-          try:
-            if f.endswith(".whl"):
-              with zipfile.ZipFile(f) as zf:
-                meta = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")][0]
-                msg = email.message_from_bytes(zf.read(meta))
-            else:
-              with tarfile.open(f) as tf:
-                info = [m for m in tf.getmembers() if m.name.endswith("/PKG-INFO") or m.name == "PKG-INFO"][0]
-                msg = email.message_from_bytes(tf.extractfile(info).read())
-            pkg = re.sub(r"[-_.]+", "-", msg["Name"].strip()).lower()
-            ver = msg["Version"].strip()
-          except Exception:
-            continue
-          if (pkg, ver) in seen:
-            continue
-          seen.add((pkg, ver))
-          if subprocess.run([
-              "gcloud", "artifacts", "versions", "describe", ver,
-              f"--package={pkg}", "--project=oss-exit-gate-prod", "--location=us", "--repository=strategicwm--pypi"
-          ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-            subprocess.run([
-                "gcloud", "artifacts", "versions", "delete", ver,
-                f"--package={pkg}", "--project=oss-exit-gate-prod", "--location=us", "--repository=strategicwm--pypi", "--quiet"
-            ], check=False)
-        PY
 
     - name: Stage to OSS Exit Gate and upload manifest
       if: steps.check_version.outputs.should_publish == 'true'
+      shell: bash
+      env:
+        LOCAL_VER: ${{ steps.check_version.outputs.local_ver }}
+        RUN_ID: ${{ github.run_id }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+        AR_PROJECT: oss-exit-gate-prod
+        AR_LOCATION: us
+        AR_REPO: strategicwm--pypi
+        MANIFEST_BUCKET: gs://oss-exit-gate-prod-projects-bucket/strategicwm/pypi/manifests
       run: |
-        TWINE_PASSWORD="$(gcloud auth print-access-token)"
-        echo "::add-mask::${TWINE_PASSWORD}"
-        python -m twine upload \
-          --repository-url "https://us-python.pkg.dev/oss-exit-gate-prod/strategicwm--pypi/" \
-          -u oauth2accesstoken \
-          -p "${TWINE_PASSWORD}" \
-          dist/*
-        python3 - dist/* <<'PY'
-        import email, json, re, sys, tarfile, zipfile
-        pairs = set()
-        for path in sys.argv[1:]:
-          if path.endswith(".whl"):
-            with zipfile.ZipFile(path) as zf:
-              for name in zf.namelist():
-                if name.endswith(".dist-info/METADATA"):
-                  msg = email.message_from_bytes(zf.read(name))
-                  pkg = re.sub(r"[-_.]+", "-", msg["Name"].strip()).lower()
-                  pairs.add((pkg, msg["Version"].strip()))
-                  break
-          elif path.endswith(".tar.gz"):
-            with tarfile.open(path, "r:gz") as tf:
-              for member in tf.getmembers():
-                if member.name.endswith("/PKG-INFO") and member.name.count("/") == 1:
-                  f = tf.extractfile(member)
-                  if f is not None:
-                    msg = email.message_from_bytes(f.read())
-                    pkg = re.sub(r"[-_.]+", "-", msg["Name"].strip()).lower()
-                    pairs.add((pkg, msg["Version"].strip()))
-                  break
-        if not pairs:
-          raise SystemExit("ERROR: No .whl/.tar.gz package metadata found for manifest.json")
+        set -euo pipefail
+        umask 077
+
+        manifest_path="${RUNNER_TEMP}/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
+        trap 'rm -f "${manifest_path}"' EXIT
+
+        # Version-scoped cleanup of any prior failed staging attempt
+        gcloud artifacts versions delete "${LOCAL_VER}" \
+          --project="${AR_PROJECT}" \
+          --location="${AR_LOCATION}" \
+          --repository="${AR_REPO}" \
+          --package="strategicwm" \
+          --quiet || true
+
+        ACCESS_TOKEN="$(gcloud auth print-access-token)"
+        echo "::add-mask::${ACCESS_TOKEN}"
+        TWINE_USERNAME="oauth2accesstoken" \
+        TWINE_PASSWORD="${ACCESS_TOKEN}" \
+          python -m twine upload \
+            --non-interactive \
+            --repository-url "https://${AR_LOCATION}-python.pkg.dev/${AR_PROJECT}/${AR_REPO}/" \
+            dist/*
+
+        python3 - "${LOCAL_VER}" "${manifest_path}" <<'PY'
+        import json, sys
+        ver, out_path = sys.argv[1:3]
         manifest = {
             "publish_all": False,
             "publishing_groups": [{
-                "packages": [{"name": pkg, "version": ver} for pkg, ver in sorted(pairs)]
+                "packages": [{"name": "strategicwm", "version": ver}]
             }],
         }
-        with open("manifest.json", "w", encoding="utf-8") as fh:
+        with open(out_path, "w", encoding="utf-8") as fh:
           json.dump(manifest, fh, indent=2)
           fh.write("\n")
         PY
-        gcloud storage cp manifest.json \
-          "gs://oss-exit-gate-prod-projects-bucket/strategicwm/pypi/manifests/manifest-${{ github.run_id }}-${{ github.run_attempt }}.json"
+
+        gcloud storage cp --if-generation-match=0 \
+          "${manifest_path}" \
+          "${MANIFEST_BUCKET}/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
+
+  # Separate least-privilege job to create the GitHub Release from CHANGELOG.md
+  github-release-job:
+    if: |
+      github.repository == 'google-deepmind/strategicwm'
+      && github.ref == 'refs/heads/main'
+      && needs.publish-job.outputs.should_publish == 'true'
+    needs: publish-job
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      with:
+        persist-credentials: false
+    - name: Create GitHub release from CHANGELOG.md
+      shell: bash
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        VERSION: ${{ needs.publish-job.outputs.local_ver }}
+      run: |
+        set -euo pipefail
+        TAG="v${VERSION}"
+        if gh release view "${TAG}" >/dev/null 2>&1; then
+          echo "GitHub release ${TAG} already exists; skipping."
+          exit 0
+        fi
+        notes_file="${RUNNER_TEMP}/release-notes-${VERSION}.md"
+        trap 'rm -f "${notes_file}"' EXIT
+        python3 - "${VERSION}" "${notes_file}" <<'PY'
+        import re, sys
+        ver, out_path = sys.argv[1:3]
+        text = open("CHANGELOG.md", encoding="utf-8").read()
+        pattern = re.compile(rf"^##\s+\[{re.escape(ver)}\][^\n]*\n(.*?)(?=^##\s+\[|\Z)", re.M | re.S)
+        m = pattern.search(text)
+        body = m.group(1).strip() if m else f"Release v{ver}"
+        open(out_path, "w", encoding="utf-8").write(body + "\n")
+        PY
+        gh release create "${TAG}" \
+          --target "${GITHUB_SHA}" \
+          --title "${TAG}" \
+          --notes-file "${notes_file}"
